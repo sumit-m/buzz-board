@@ -1,0 +1,41 @@
+# System unit: /etc/systemd/system/buzz-board.service (server/deploy/install.sh)
+# Started by buzz-board.socket; never enabled on its own. It holds no key; it
+# runs as its own system user, which owns the boards, and can write nothing
+# else.
+[Unit]
+Description=Buzz task boards
+Requires=buzz-board.socket
+
+[Service]
+Type=simple
+User=buzz-board
+Group=buzz-board
+ExecStart=/opt/buzz-board/buzz-board-service
+EnvironmentFile=/etc/buzz-board/env
+Environment=BUZZ_BOARDS_DIR=/var/lib/buzz-board/boards
+Restart=on-failure
+TimeoutStopSec=15
+UMask=0077
+MemoryMax=512M
+ProtectSystem=strict
+ReadWritePaths=/var/lib/buzz-board/boards
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+ProtectKernelLogs=yes
+PrivateDevices=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# The relay, over HTTPS.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TasksMax=128
+IPAddressDeny=169.254.169.254

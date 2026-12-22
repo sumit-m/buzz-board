@@ -1,9 +1,12 @@
 //! The HTTP API Caddy routes `/buzz-board/` to. The community asked and the
-//! signer's key pick the board, so nobody can name another's.
+//! signer's key pick the board, so nobody can name another's; an agent's is
+//! picked by the message that asked it.
 //!
 //!   GET  /buzz-board/state[?since=<version>]  everything on the signer's board,
 //!        or `{"version", "unchanged": true}`
 //!   POST /buzz-board/call  `{"method", "args"}` -> `{"ok"}` (methods.rs)
+//!   POST /buzz-board/agent `{"command", "args", "message"}` -> `{"ok"}`: an
+//!        agent, on the board of who wrote that message (agents.rs)
 
 use std::convert::Infallible;
 use std::os::fd::FromRawFd;
@@ -19,17 +22,20 @@ use hyper::header::{
 };
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use openboard_core::CoreError;
+use openboard_core::{CoreError, ProjectStore};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 use tracing::{info, warn};
 
-use crate::auth::{MEMBER_HEADER, Members, signer};
-use crate::boards::{BoardId, Boards};
+use crate::agents::{self, OnTask, forbid};
+use crate::ask::Caller;
+use crate::auth::{ATTESTATION_HEADER, MEMBER_HEADER, Members, Relay, RelayRead, signer};
+use crate::boards::{Board, BoardId, Boards};
 use crate::config::{Config, origin_host};
 use crate::methods::{self, Failure};
-use crate::reasons::Reasons;
+use crate::relay_query::agent_query;
+use crate::work::{Works, holds};
 
 const PREFIX: &str = "/buzz-board/";
 const MAX_BODY: usize = 1024 * 1024;
@@ -68,6 +74,7 @@ impl From<Failure> for Refusal {
 
 pub struct Service {
     config: Config,
+    relay: Relay,
     members: Members,
     boards: Boards,
 }
@@ -79,9 +86,23 @@ struct Call {
     args: Value,
 }
 
+#[derive(Deserialize)]
+struct AgentCall {
+    command: String,
+    #[serde(default)]
+    args: Value,
+    /// The id of the message that asked the agent.
+    message: Option<String>,
+}
+
 impl Service {
     pub fn new(config: Config) -> Result<Self> {
-        Ok(Self { members: Members::new(&config)?, boards: Boards::new(config.boards.clone()), config })
+        Ok(Self {
+            relay: Relay::new(&config)?,
+            members: Members::default(),
+            boards: Boards::new(config.boards.clone()),
+            config,
+        })
     }
 
     pub async fn handle<B>(self: &Arc<Self>, request: Request<B>) -> Response<Full<Bytes>>
@@ -123,6 +144,7 @@ impl Service {
         let host = header(HOST.as_str());
         let authorization = header(AUTHORIZATION.as_str());
         let token = Some(header(MEMBER_HEADER)).filter(|token| !token.is_empty());
+        let attestation = header(ATTESTATION_HEADER);
         let origin = self
             .config
             .origin_for(&host)
@@ -137,12 +159,32 @@ impl Service {
             .to_bytes();
 
         let signer = signer(&format!("{origin}{target}"), &method, &authorization, &body)?;
-        self.members.check(&origin, &signer, token.as_deref()).await?;
-
-        let id = BoardId { community: origin_host(&origin).to_string(), owner: signer };
+        let community = origin_host(&origin).to_string();
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        let route = path.strip_prefix(PREFIX);
         let service = self.clone();
-        let work: Box<dyn FnOnce() -> Result<Value, Refusal> + Send> = match (&method, path.strip_prefix(PREFIX)) {
+        if (&method, route) == (&Method::POST, Some("agent")) {
+            let call: AgentCall = serde_json::from_slice(&body)
+                .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+            let message = call.message.as_deref();
+            if message
+                .is_some_and(|id| id.len() != 64 || !id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+            {
+                return Err(Refusal::new(StatusCode::BAD_REQUEST, "A message's id is 64 lowercase hex digits"));
+            }
+            let token =
+                token.ok_or_else(|| Refusal::new(StatusCode::PRECONDITION_REQUIRED, "Sign the relay read too"))?;
+            let query = agent_query(&signer, message);
+            let attestation = Some(attestation.as_str()).filter(|tag| !tag.is_empty());
+            let read = RelayRead { origin: &origin, signer: &signer, query, token: &token, attestation };
+            let answer = self.relay.read(read).await?;
+            let caller = Caller::new(signer, message, &answer, self.config.ask_for);
+            return blocking(move || service.agent(&community, &caller, &call.command, call.args)).await;
+        }
+        self.members.check(&self.relay, &origin, &signer, token.as_deref()).await?;
+
+        let id = BoardId { community, owner: signer };
+        let work: Box<dyn FnOnce() -> Result<Value, Refusal> + Send> = match (&method, route) {
             (&Method::GET, Some("state")) => {
                 let since = query.strip_prefix("since=").map(str::to_string);
                 Box::new(move || service.state(&id, since.as_deref()))
@@ -154,10 +196,7 @@ impl Service {
             }
             _ => return Err(Refusal::new(StatusCode::NOT_FOUND, "No such route")),
         };
-        tokio::task::spawn_blocking(work).await.map_err(|error| {
-            warn!("a call stopped: {error}");
-            Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "The board could not be read or saved")
-        })?
+        blocking(work).await
     }
 
     fn state(&self, id: &BoardId, since: Option<&str>) -> Result<Value, Refusal> {
@@ -170,9 +209,9 @@ impl Service {
             return Ok(json!({ "version": version, "unchanged": true }));
         }
         let mut state = methods::state(&store)?;
-        state["reasons"] = json!(board.reasons.current(&store).unwrap_or_else(|error| {
+        state["work"] = json!(board.work.read().unwrap_or_else(|error| {
             warn!("{error}");
-            Reasons::new()
+            Works::new()
         }));
         Ok(versioned(version, state))
     }
@@ -193,17 +232,148 @@ impl Service {
             }
         };
         let store = board.store();
+        if method == "mark_seen" {
+            let Seen { id } = methods::args(args)?;
+            board.work.update(&store, |works| {
+                if let Some(work) = works.get_mut(&id) {
+                    work.seen = true;
+                }
+            })?;
+            self.boards.changed(&board);
+            return Ok(json!({ "ok": null }));
+        }
         let answer = methods::call(&store, &method, args);
         // A call of several steps may have saved some before it failed.
         if !methods::is_read(&method) {
-            self.boards.changed(&board);
-            // The change is saved by now, whatever becomes of an old reason.
-            if let Err(error) = board.reasons.forget_settled(&store) {
-                warn!("{error}");
-            }
+            self.changed(&board, &store);
         }
         Ok(json!({ "ok": answer? }))
     }
+
+    fn changed(&self, board: &Board, store: &ProjectStore) {
+        self.boards.changed(board);
+        // The change is saved by now, whatever becomes of an agent's old wait.
+        if let Err(error) = board.work.update(store, |_| {}) {
+            warn!("{error}");
+        }
+    }
+
+    fn agent(&self, community: &str, caller: &Caller, command: &str, args: Value) -> Result<Value, Refusal> {
+        let answer = match (command, OnTask::named(command)) {
+            ("held", _) => self.held(community, caller)?,
+            ("tasks" | "add", _) => {
+                let ask = caller.fresh().map_err(forbid)?;
+                let id = BoardId { community: community.to_string(), owner: ask.owner.clone() };
+                let board = self.boards.board(&id, false)?.ok_or_else(no_board)?;
+                let store = board.store_for(&caller.name);
+                if command == "tasks" {
+                    agents::list(&store, args)?
+                } else {
+                    let added = agents::add(&store, args);
+                    self.changed(&board, &store);
+                    added?
+                }
+            }
+            (_, Some(command)) => {
+                let Named { task: name } = methods::args(args.clone())?;
+                let id = self.board_of(community, caller, &name)?;
+                let board = self.boards.board(&id, false)?.ok_or_else(no_board)?;
+                let store = board.store_for(&caller.name);
+                let ask = caller.fresh().ok().filter(|ask| ask.owner == id.owner);
+                // Looked up again: the board was free since `board_of`.
+                let task = agents::find(&store, &name)?.filter(|task| ask.is_some() || holds(task, &caller.key));
+                let task = task.ok_or_else(|| forbid(format!("You no longer hold {name}.")))?;
+                let answer = agents::on_task(&board, &store, caller, ask, task, command, args);
+                self.changed(&board, &store);
+                answer?
+            }
+            _ => return Err(Refusal::new(StatusCode::BAD_REQUEST, format!("Unknown command '{command}'"))),
+        };
+        Ok(json!({ "ok": answer }))
+    }
+
+    /// The board `name` is on for `caller`: where it holds that task, or the
+    /// one it was asked to use.
+    fn board_of(&self, community: &str, caller: &Caller, name: &str) -> Result<BoardId, Refusal> {
+        let mut holding = Vec::new();
+        for id in self.boards.worked_on_by(community, &caller.key)? {
+            let Some(board) = self.boards.board(&id, false)? else { continue };
+            if agents::find(&board.store(), name)?.is_some_and(|task| holds(&task, &caller.key)) {
+                holding.push(id);
+            }
+        }
+        // An old message still says whose board a held task is on.
+        let author = caller.ask.as_ref().ok().map(|ask| &ask.owner);
+        if let Some(at) = holding.iter().position(|id| Some(&id.owner) == author) {
+            return Ok(holding.swap_remove(at));
+        }
+        match caller.fresh() {
+            Ok(ask) => {
+                let id = BoardId { community: community.to_string(), owner: ask.owner.clone() };
+                let board = self.boards.board(&id, false)?;
+                let found = board.as_ref().map(|board| agents::find(&board.store(), name)).transpose()?.flatten();
+                match (found, holding.pop()) {
+                    (Some(_), _) => Ok(id),
+                    // Asked by someone else meanwhile, such as a helper.
+                    (None, Some(held)) if holding.is_empty() => Ok(held),
+                    _ if board.is_none() => Err(no_board()),
+                    _ => Err(Refusal::new(StatusCode::NOT_FOUND, format!("The board has no {name}."))),
+                }
+            }
+            Err(why) => match holding.pop() {
+                Some(held) if holding.is_empty() => Ok(held),
+                Some(_) => Err(forbid(format!(
+                    "You hold a {name} on more than one board. Pass --message with a message of the owner you mean."
+                ))),
+                None => Err(forbid(format!("You don't hold {name}. {why}"))),
+            },
+        }
+    }
+
+    /// What `caller` holds, on every board.
+    fn held(&self, community: &str, caller: &Caller) -> Result<Value, Refusal> {
+        let mut held = Vec::new();
+        for id in self.boards.worked_on_by(community, &caller.key)? {
+            let Some(board) = self.boards.board(&id, false)? else { continue };
+            let store = board.store();
+            for (task_id, work) in board.work.read()? {
+                let Some(task) = store.task(task_id)?.filter(|task| holds(task, &caller.key)) else { continue };
+                held.push(json!({
+                    "task": agents::display(&store, &task)?,
+                    "title": task.title,
+                    "waiting_for_owner": work.reason,
+                    "waiting_on": work.helper,
+                    "owner": id.owner,
+                    "asked_in": { "channel": work.channel, "message": work.message },
+                }));
+            }
+        }
+        Ok(json!(held))
+    }
+}
+
+#[derive(Deserialize)]
+struct Seen {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    task: String,
+}
+
+fn no_board() -> Refusal {
+    Refusal::new(
+        StatusCode::NOT_FOUND,
+        "The author of that message has no board here. Only a board's owner can ask you to use it.",
+    )
+}
+
+async fn blocking(work: impl FnOnce() -> Result<Value, Refusal> + Send + 'static) -> Result<Value, Refusal> {
+    tokio::task::spawn_blocking(work).await.map_err(|error| {
+        warn!("a call stopped: {error}");
+        Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "The board could not be read or saved")
+    })?
 }
 
 fn versioned(version: String, mut state: Value) -> Value {
@@ -269,11 +439,14 @@ pub async fn serve(listener: UnixListener, service: Arc<Service>) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use nostr::filter::MatchEventOptions;
     use nostr::hashes::Hash;
     use nostr::hashes::sha256::Hash as Sha256;
     use nostr::nips::nip98::HttpData;
-    use nostr::{Keys, Url};
-    use openboard_core::AgentSession;
+    use nostr::{Event, EventBuilder, Filter, Keys, Kind, Tag, Timestamp, Url};
 
     use super::*;
     use crate::auth::member_query;
@@ -293,6 +466,7 @@ mod tests {
                 boards: boards.path().to_path_buf(),
                 socket: None,
                 ca: None,
+                ask_for: Duration::from_secs(3600),
             };
             Self { service: Arc::new(Service::new(config).unwrap()), boards }
         }
@@ -483,32 +657,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reason_goes_once_its_agent_no_longer_waits() {
-        let fixture = Fixture::new();
-        let owner = fixture.member();
-        fixture.ok(&owner, "create_project", json!({ "name": "Website" })).await;
-        let lanes = fixture.state(&owner, "").await["lanes"].clone();
-        let task =
-            fixture.ok(&owner, "create_task", json!({ "lane_id": lanes[1]["id"], "title": "Domain" })).await["id"]
-                .as_str()
-                .unwrap()
-                .to_string();
-        let id = BoardId { community: "board.example".into(), owner: owner.public_key().to_hex() };
-        let board = fixture.service.boards.board(&id, false).unwrap_or_else(|_| panic!()).unwrap();
-        board.store().claim_task(task.clone(), "opus".into(), None, false).unwrap();
-        let wait = || board.store().set_agent_session(task.clone(), AgentSession::Blocked, None, None).unwrap();
-        wait();
-        std::fs::write(&board.reasons.0, json!({ &task: "Needs the DNS login" }).to_string()).unwrap();
-        assert_eq!(fixture.state(&owner, "").await["reasons"], json!({ &task: "Needs the DNS login" }));
-
-        fixture.ok(&owner, "move_task", json!({ "id": task, "lane_id": lanes[3]["id"] })).await;
-        fixture.ok(&owner, "move_task", json!({ "id": task, "lane_id": lanes[1]["id"] })).await;
-        board.store().claim_task(task.clone(), "opus".into(), None, false).unwrap();
-        wait();
-        assert_eq!(fixture.state(&owner, "").await["reasons"], json!({}));
-    }
-
-    #[tokio::test]
     async fn each_community_has_its_own_board_of_a_member() {
         let fixture = Fixture::new();
         let owner = fixture.member();
@@ -523,5 +671,260 @@ mod tests {
         let (status, state) = fixture.ask(there).await;
         assert_eq!((status, &state["projects"]), (StatusCode::OK, &json!([])));
         assert_eq!(fixture.state(&owner, "").await["projects"].as_array().unwrap().len(), 1);
+    }
+    /// A relay that answers `/query` with what it holds, and a service for it.
+    struct Asked {
+        fixture: Fixture,
+        origin: String,
+        owner: Keys,
+        messages: Arc<Mutex<Vec<Event>>>,
+    }
+
+    impl Asked {
+        async fn new() -> Self {
+            let messages: Arc<Mutex<Vec<Event>>> = Arc::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let held = messages.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let held = held.clone();
+                    let answer = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let held = held.clone();
+                        async move {
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            let filters: Vec<Filter> = serde_json::from_slice(&body).unwrap();
+                            let held = held.lock().unwrap();
+                            let found = held.iter().filter(|event| {
+                                filters.iter().any(|filter| filter.match_event(event, MatchEventOptions::new()))
+                            });
+                            let found = serde_json::to_vec(&found.collect::<Vec<_>>()).unwrap();
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(found))))
+                        }
+                    });
+                    let http = hyper::server::conn::http1::Builder::new();
+                    tokio::spawn(http.serve_connection(TokioIo::new(stream), answer));
+                }
+            });
+            let boards = tempfile::tempdir().unwrap();
+            let config = Config {
+                origins: vec![origin.clone()],
+                boards: boards.path().to_path_buf(),
+                socket: None,
+                ca: None,
+                ask_for: Duration::from_secs(3600),
+            };
+            let service = Arc::new(Service::new(config).unwrap());
+            let owner = Keys::generate();
+            service.members.remember(format!("{origin} {}", owner.public_key().to_hex()));
+            Self { fixture: Fixture { service, boards }, origin, owner, messages }
+        }
+
+        fn publish(&self, author: &Keys, kind: u16, content: &str, tags: &[[&str; 2]], minutes_ago: u64) -> String {
+            let event = EventBuilder::new(Kind::from(kind), content)
+                .tags(tags.iter().map(|tag| Tag::parse(tag.iter().copied()).unwrap()))
+                .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - minutes_ago * 60))
+                .sign_with_keys(author)
+                .unwrap();
+            let id = event.id.to_hex();
+            self.messages.lock().unwrap().push(event);
+            id
+        }
+
+        fn agent(&self, name: &str) -> Keys {
+            let keys = Keys::generate();
+            self.publish(&keys, 0, &json!({ "name": name }).to_string(), &[], 0);
+            keys
+        }
+
+        /// The owner's message to `agent`.
+        fn ask(&self, agent: &Keys, minutes_ago: u64) -> String {
+            let key = agent.public_key().to_hex();
+            self.publish(&self.owner, 9, "please", &[["h", "channel"], ["p", &key]], minutes_ago)
+        }
+
+        async fn post(&self, keys: &Keys, route: &str, body: Value, token: Option<String>) -> (StatusCode, Value) {
+            let (body, target) = (body.to_string(), format!("/buzz-board/{route}"));
+            let url = format!("{}{target}", self.origin);
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(&target)
+                .header(HOST, self.origin.strip_prefix("http://").unwrap())
+                .header(AUTHORIZATION, authorization(keys, "POST", &url, &body).await);
+            if let Some(token) = token {
+                request = request.header(MEMBER_HEADER, token);
+            }
+            self.fixture.ask(request.body(Full::new(Bytes::from(body))).unwrap()).await
+        }
+
+        async fn owner(&self, method: &str, args: Value) -> Value {
+            let (status, answer) =
+                self.post(&self.owner, "call", json!({ "method": method, "args": args }), None).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {answer}");
+            answer["ok"].clone()
+        }
+
+        async fn run(&self, agent: &Keys, message: Option<&str>, command: &str, args: Value) -> (StatusCode, Value) {
+            let query = agent_query(&agent.public_key().to_hex(), message);
+            let token = authorization(agent, "POST", &format!("{}/query", self.origin), &query).await;
+            let body = json!({ "command": command, "args": args, "message": message });
+            self.post(agent, "agent", body, Some(token)).await
+        }
+
+        async fn done(&self, agent: &Keys, message: Option<&str>, command: &str, args: Value) -> Value {
+            let (status, answer) = self.run(agent, message, command, args).await;
+            assert_eq!(status, StatusCode::OK, "{command}: {answer}");
+            answer["ok"].clone()
+        }
+
+        async fn refused(&self, agent: &Keys, message: Option<&str>, command: &str, args: Value) {
+            let (status, answer) = self.run(agent, message, command, args).await;
+            assert!(status.is_client_error(), "{command}: {answer}");
+        }
+
+        /// The owner's board as its pages read it.
+        fn board(&self) -> Value {
+            let community = self.origin.strip_prefix("http://").unwrap().to_string();
+            let id = BoardId { community, owner: self.owner.public_key().to_hex() };
+            self.fixture.service.state(&id, None).unwrap_or_else(|Refusal(_, why)| panic!("{why}"))
+        }
+
+        /// Its two tasks, WEB-1 and WEB-2, by id.
+        async fn with_tasks() -> (Self, [String; 2]) {
+            let asked = Self::new().await;
+            asked.owner("create_project", json!({ "name": "Website", "key": "WEB" })).await;
+            let lane = asked.board()["lanes"][1]["id"].clone();
+            let mut ids = [String::new(), String::new()];
+            for id in &mut ids {
+                let task = asked.owner("create_task", json!({ "lane_id": lane, "title": "Header" })).await;
+                *id = task["id"].as_str().unwrap().to_string();
+            }
+            (asked, ids)
+        }
+    }
+
+    fn web(number: u8) -> Value {
+        json!({ "task": format!("WEB-{number}") })
+    }
+
+    #[tokio::test]
+    async fn an_agent_uses_a_board_only_when_its_owner_just_asked_it_to() {
+        let (asked, _) = Asked::with_tasks().await;
+        let (opus, sonnet) = (asked.agent("Opus"), asked.agent("Sonnet"));
+        let fresh = asked.ask(&opus, 1);
+        let listed = asked.done(&opus, Some(&fresh), "tasks", json!({})).await;
+        assert_eq!(listed["projects"][0]["tasks"][0]["task"], "WEB-1");
+        let new = json!({ "project": "web", "title": "Footer", "lane": "To do", "priority": "high" });
+        assert_eq!(asked.done(&opus, Some(&fresh), "add", new.clone()).await["task"], "WEB-3");
+
+        let old = asked.ask(&opus, 61);
+        let to_sonnet = asked.ask(&sonnet, 1);
+        let opus_key = opus.public_key().to_hex();
+        let by_an_agent = asked.publish(&sonnet, 9, "please", &[["h", "channel"], ["p", &opus_key]], 1);
+        let deleted = "0".repeat(64);
+        for message in [None, Some(&old), Some(&to_sonnet), Some(&by_an_agent), Some(&deleted)] {
+            let message = message.map(String::as_str);
+            for (command, args) in [("tasks", json!({})), ("add", new.clone()), ("show", web(1)), ("claim", web(1))] {
+                asked.refused(&opus, message, command, args).await;
+            }
+        }
+        for command in ["delete", "delete_task", "restore_change", "create_project"] {
+            asked.refused(&opus, Some(&fresh), command, web(1)).await;
+        }
+
+        let query = agent_query(&opus_key, Some(&fresh));
+        let borrowed = authorization(&sonnet, "POST", &format!("{}/query", asked.origin), &query).await;
+        let body = json!({ "command": "tasks", "message": fresh });
+        assert_eq!(asked.post(&opus, "agent", body.clone(), Some(borrowed)).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(asked.post(&opus, "agent", body, None).await.0, StatusCode::PRECONDITION_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn a_claim_lasts_for_that_task_until_it_ends() {
+        let (asked, [first, second]) = Asked::with_tasks().await;
+        // Two agents of one name: the key tells them apart.
+        let (opus, other) = (asked.agent("Opus"), asked.agent("Opus"));
+        let (fresh, others) = (asked.ask(&opus, 1), asked.ask(&other, 1));
+        asked.done(&opus, Some(&fresh), "claim", web(1)).await;
+        let work = &asked.board()["work"][&first];
+        assert_eq!((&work["agent"], &work["message"]), (&json!(opus.public_key().to_hex()), &json!(fresh)));
+
+        let note = |text: &str| json!({ "task": "WEB-1", "text": text });
+        asked.done(&opus, None, "note", note("Halfway")).await;
+        assert_eq!(asked.done(&opus, None, "held", json!({})).await[0]["task"], "WEB-1");
+        asked.refused(&opus, None, "note", json!({ "task": "WEB-2", "text": "x" })).await;
+        asked.refused(&opus, None, "tasks", json!({})).await;
+        for (command, args) in
+            [("edit", json!({ "task": "WEB-1", "title": "x" })), ("claim", web(1)), ("finish", web(1))]
+        {
+            asked.refused(&other, Some(&others), command, args).await;
+        }
+
+        let history = asked.owner("task_history", json!({ "id": first })).await;
+        assert_eq!((&history[0]["field"], &history[0]["actor"]), (&json!("notes"), &json!("opus")));
+        asked.owner("update_task", json!({ "id": first, "changes": { "priority": "low" } })).await;
+        assert_eq!(asked.owner("task_history", json!({ "id": first })).await[0]["actor"], "");
+
+        asked.owner("release_task", json!({ "id": first })).await;
+        asked.refused(&opus, None, "note", note("Still me")).await;
+        asked.done(&other, Some(&others), "claim", web(1)).await;
+        asked.refused(&opus, Some(&fresh), "claim", web(1)).await;
+
+        asked.done(&opus, Some(&fresh), "claim", web(2)).await;
+        asked.done(&opus, None, "finish", json!({ "task": "WEB-2", "note": "Shipped" })).await;
+        let board = asked.board();
+        assert_eq!(
+            (&board["work"][&second]["finished"], &board["work"][&second]["seen"]),
+            (&json!(true), &json!(false))
+        );
+        asked.refused(&opus, None, "note", json!({ "task": "WEB-2", "text": "x" })).await;
+        asked.owner("mark_seen", json!({ "id": second })).await;
+        assert_eq!(asked.board()["work"][&second]["seen"], true);
+    }
+
+    #[tokio::test]
+    async fn a_wait_says_what_for_and_ends_with_it() {
+        let (asked, [first, _]) = Asked::with_tasks().await;
+        let opus = asked.agent("Opus");
+        let fresh = asked.ask(&opus, 1);
+        let wait = |reason: Value, on: Value| json!({ "task": "WEB-1", "reason": reason, "on": on });
+        asked.refused(&opus, Some(&fresh), "wait", wait(json!("The login"), Value::Null)).await;
+        asked.done(&opus, Some(&fresh), "claim", web(1)).await;
+        asked.refused(&opus, None, "wait", wait(json!("  "), Value::Null)).await;
+        asked.done(&opus, None, "wait", wait(json!("The login"), Value::Null)).await;
+        let session = |board: &Value| {
+            let tasks = board["tasks"].as_array().unwrap();
+            tasks.iter().find(|task| task["id"] == *first).unwrap()["agent_session"].clone()
+        };
+        let board = asked.board();
+        assert_eq!((session(&board), &board["work"][&first]["reason"]), (json!("blocked"), &json!("The login")));
+
+        asked.done(&opus, None, "claim", web(1)).await;
+        asked.done(&opus, None, "wait", wait(Value::Null, json!("sonnet"))).await;
+        let board = asked.board();
+        assert_eq!((session(&board), &board["work"][&first]["helper"]), (json!("working"), &json!("sonnet")));
+        assert_eq!(board["work"][&first]["reason"], Value::Null);
+        asked.done(&opus, None, "note", json!({ "task": "WEB-1", "text": "Sonnet is done" })).await;
+        assert_eq!(asked.board()["work"][&first]["helper"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn an_agents_note_outlives_what_the_owner_was_typing() {
+        let (asked, [first, _]) = Asked::with_tasks().await;
+        let opus = asked.agent("Opus");
+        asked.owner("update_task", json!({ "id": first, "changes": { "notes": "Plan" } })).await;
+        asked.done(&opus, Some(&asked.ask(&opus, 1)), "note", json!({ "task": "WEB-1", "text": "Done" })).await;
+        let typed = json!({ "notes": "The plan", "notes_before": "Plan" });
+        let saved = asked.owner("update_task", json!({ "id": first, "changes": typed })).await;
+        assert_eq!(saved["notes"], "The plan\n\n**opus:** Done");
+
+        // Typed on while the last words were being saved.
+        for (notes, before) in [("The plan, b", "The plan"), ("The plan, better", "The plan")] {
+            let typed = json!({ "notes": notes, "notes_before": before });
+            asked.owner("update_task", json!({ "id": first, "changes": typed })).await;
+        }
+        let notes = asked.owner("task_history", json!({ "id": first })).await[0]["new_value"].clone();
+        assert!(!notes.as_str().unwrap().contains("better, b"), "{notes}");
     }
 }

@@ -10,11 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openboard_core::{CoreError, ProjectStore};
 
-use crate::reasons::ReasonFile;
+use crate::work::WorkFile;
 
 /// An open board nobody used for this long is closed.
 const IDLE: Duration = Duration::from_secs(10 * 60);
 const IN_MEMORY: &str = ":memory:";
+const WORK_SUFFIX: &str = ".agents.json";
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct BoardId {
@@ -42,13 +43,21 @@ pub struct Board {
     /// One call at a time: a call may be several of the core's, and the name
     /// its changes are recorded under belongs to the store.
     store: Mutex<Arc<ProjectStore>>,
-    pub reasons: ReasonFile,
+    pub work: WorkFile,
     state: AtomicU64,
 }
 
 impl Board {
+    /// The board, with its owner making the changes.
     pub fn store(&self) -> MutexGuard<'_, Arc<ProjectStore>> {
-        self.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.store_for("")
+    }
+
+    /// The board, with `actor` named in its history for what changes.
+    pub fn store_for(&self, actor: &str) -> MutexGuard<'_, Arc<ProjectStore>> {
+        let store = self.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.set_actor(actor);
+        store
     }
 }
 
@@ -75,11 +84,25 @@ impl Boards {
         let store = ProjectStore::open(path.to_string_lossy().into_owned())?;
         let board = Arc::new(Board {
             store: Mutex::new(store),
-            reasons: ReasonFile(community.join(format!("{}.reasons.json", id.owner))),
+            work: WorkFile(community.join(format!("{}{WORK_SUFFIX}", id.owner))),
             state: AtomicU64::new(self.next_state()),
         });
         open.insert(id.clone(), Entry { board: board.clone(), used: now });
         Ok(Some(board))
+    }
+
+    /// The boards of `community` on which `agent` has worked.
+    pub fn worked_on_by(&self, community: &str, agent: &str) -> Result<Vec<BoardId>, CoreError> {
+        let Ok(files) = std::fs::read_dir(self.dir.join(community)) else { return Ok(Vec::new()) };
+        let mut boards = Vec::new();
+        for file in files.flatten() {
+            let name = file.file_name();
+            let Some(owner) = name.to_str().and_then(|name| name.strip_suffix(WORK_SUFFIX)) else { continue };
+            if WorkFile(file.path()).read()?.values().any(|work| work.agent == agent) {
+                boards.push(BoardId { community: community.to_string(), owner: owner.to_string() });
+            }
+        }
+        Ok(boards)
     }
 
     /// An empty board that is never kept: what a new owner's file will say.

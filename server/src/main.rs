@@ -1,13 +1,16 @@
-//! `buzz-board`: personal task boards for the members of a Buzz community,
+//! `buzz-board-service`: personal task boards for the members of a Buzz community,
 //! on OpenBoard's core (`../core`, unchanged). The screens are buzz-web's
-//! `plugins/board`; the README has the API and the setup.
+//! `plugins/board`, and agents use `buzz-board` (`bin/`); the README has the API and the setup.
 
+mod agents;
 mod api;
+mod ask;
 mod auth;
 mod boards;
 mod config;
 mod methods;
-mod reasons;
+mod relay_query;
+mod work;
 
 use std::sync::Arc;
 

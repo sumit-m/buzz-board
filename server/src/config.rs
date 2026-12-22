@@ -1,8 +1,12 @@
 //! Settings, from the environment (the unit's `EnvironmentFile`).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+
+/// Without `BUZZ_BOARD_ASK_MINUTES`.
+const ASK_MINUTES: u64 = 60;
 
 pub struct Config {
     /// Each community's origin on this server; a request's Host picks one.
@@ -13,6 +17,8 @@ pub struct Config {
     pub socket: Option<PathBuf>,
     /// CA bundle for a relay on a private authority.
     pub ca: Option<PathBuf>,
+    /// How long after the owner's message the agent it names may use the board.
+    pub ask_for: Duration,
 }
 
 impl Config {
@@ -24,6 +30,7 @@ impl Config {
             boards: path("BUZZ_BOARDS_DIR").context("set BUZZ_BOARDS_DIR")?,
             socket: path("BUZZ_BOARD_SOCKET"),
             ca: path("BUZZ_BOARD_CA"),
+            ask_for: ask_for(std::env::var("BUZZ_BOARD_ASK_MINUTES").ok().as_deref())?,
         })
     }
 
@@ -36,6 +43,15 @@ impl Config {
 /// `board.example` for `https://board.example`.
 pub fn origin_host(origin: &str) -> &str {
     origin.split_once("://").map_or(origin, |(_, host)| host)
+}
+
+fn ask_for(minutes: Option<&str>) -> Result<Duration> {
+    let minutes = match minutes.map(str::trim).filter(|minutes| !minutes.is_empty()) {
+        Some(minutes) => minutes.parse().ok().filter(|minutes| *minutes > 0),
+        None => Some(ASK_MINUTES),
+    };
+    let minutes: u64 = minutes.context("BUZZ_BOARD_ASK_MINUTES is not a number of minutes")?;
+    Ok(Duration::from_secs(minutes * 60))
 }
 
 fn parse_origins(list: &str) -> Result<Vec<String>> {

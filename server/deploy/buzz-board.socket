@@ -1,0 +1,14 @@
+# System unit: /etc/systemd/system/buzz-board.socket (server/deploy/install.sh)
+# systemd holds the socket and starts buzz-board.service on the first
+# request. The folder is root's: only Caddy (mounting it) and root reach the
+# socket.
+[Unit]
+Description=Buzz task boards (socket)
+
+[Socket]
+ListenStream=/run/buzz-board/board.sock
+SocketMode=0660
+DirectoryMode=0750
+
+[Install]
+WantedBy=sockets.target

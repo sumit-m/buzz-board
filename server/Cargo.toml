@@ -7,10 +7,21 @@ publish = false
 license = "MIT"
 description = "Personal task boards for a Buzz community, on OpenBoard's core"
 
+# What a server runs, and the command its agents use it with.
+[[bin]]
+name = "buzz-board-service"
+path = "src/main.rs"
+
+[[bin]]
+name = "buzz-board"
+path = "src/bin/buzz-board.rs"
+
 [dependencies]
 openboard-core = { path = "../core" }
 
 anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

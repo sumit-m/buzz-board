@@ -1,0 +1,50 @@
+# LOCAL DIVERGENCE (sumit-m/buzz-board): the release a Buzz server installs
+# (sumit-m/buzz-agents server/vps takes the latest release). OpenBoard's own
+# workflows are disabled on this fork. Every push to main builds one,
+# whatever it changed: a server waits for the latest commit's release. So
+# does a board-<date> tag (buzz-agents server/release.sh tags every repo).
+# buzz-board-linux-x86_64.tar.gz: server/deploy/ and the two binaries.
+name: Server release
+
+on:
+  push:
+    branches: [main]
+    tags: ["board-*"]
+
+permissions:
+  contents: write
+
+# A newer push cancels an older build: the latest release is the newest commit.
+concurrency:
+  group: server-release
+  cancel-in-progress: true
+
+jobs:
+  release:
+    # Its glibc (24.04) runs on the server's Ubuntu 26.04.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --release --locked
+        working-directory: server
+      - run: cargo build --release --locked
+        working-directory: server
+      - name: Package
+        run: |
+          { git ls-files server/deploy server/README.md LICENSE; echo server/target/release/buzz-board; echo server/target/release/buzz-board-service; } > files
+          tar -czf buzz-board-linux-x86_64.tar.gz -T files
+          sha256sum buzz-board-linux-x86_64.tar.gz > SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # A branch push is tagged here; a pushed board-* tag is used as it is.
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then tag="$GITHUB_REF_NAME"; else tag="board-$(date -u +%Y.%m.%d-%H%M)-${GITHUB_SHA::7}"; fi
+          gh release create "$tag" buzz-board-linux-x86_64.tar.gz SHA256SUMS --target "$GITHUB_SHA" --title "$tag" --notes "Server build of $GITHUB_SHA."
+          # The newest 10 releases stay.
+          gh release list --limit 100 --json tagName,createdAt --jq 'sort_by(.createdAt) | reverse | .[10:][] | .tagName' |
+            xargs -r -n1 gh release delete --yes --cleanup-tag

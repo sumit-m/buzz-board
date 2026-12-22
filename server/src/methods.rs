@@ -1,4 +1,4 @@
-//! What a board's owner can ask of it. Only these methods are answered: the
+//! What a board's owner can ask of it (an agent's commands are in `agents.rs`). Only these methods are answered: the
 //! core also reads and writes server paths (repositories, imports, exports,
 //! connectors), which nobody reaches from here.
 
@@ -15,6 +15,9 @@ const READS: [&str; 4] = ["suggest_project_key", "archived_tasks", "task_history
 pub fn is_read(method: &str) -> bool {
     READS.contains(&method)
 }
+
+/// How an agent's note begins, below what was there (`**opus:** …`).
+pub const NOTE_MARK: &str = "**";
 
 pub enum Failure {
     /// The call names no method here, or its arguments don't fit.
@@ -131,19 +134,22 @@ struct DeleteLane {
     move_tasks_to: String,
 }
 
-/// The fields of a task its owner edits; one left out stays as it is.
+/// The fields of a task that are edited; one left out stays as it is.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct TaskChanges {
-    title: Option<String>,
-    notes: Option<String>,
-    kind: Option<TaskKind>,
-    priority: Option<Priority>,
+pub struct TaskChanges {
+    pub title: Option<String>,
+    pub notes: Option<String>,
+    /// The notes the new ones were typed over. What an agent added below
+    /// them since is kept.
+    pub notes_before: Option<String>,
+    pub kind: Option<TaskKind>,
+    pub priority: Option<Priority>,
     #[serde(default, deserialize_with = "given")]
-    due_date: Option<Option<String>>,
+    pub due_date: Option<Option<String>>,
     #[serde(default, deserialize_with = "given")]
-    module_id: Option<Option<String>>,
-    label_ids: Option<Vec<String>>,
+    pub module_id: Option<Option<String>>,
+    pub label_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -200,11 +206,11 @@ struct RestoreChange {
 }
 
 /// Tells a field given as null (clear it) from one left out (keep it).
-fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<Option<T>>, D::Error> {
+pub fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(deserializer).map(Some)
 }
 
-fn args<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
+pub fn args<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
     serde_json::from_value(value).map_err(|error| Failure::BadCall(error.to_string()))
 }
 
@@ -279,6 +285,7 @@ pub fn call(store: &ProjectStore, method: &str, value: Value) -> Answer {
         "archive_task" => json_of(store.archive_task(args::<Id>(value)?.id)?),
         "restore_task" => json_of(store.restore_task(args::<Id>(value)?.id)?),
         "delete_task" => json_of(store.delete_task(args::<Id>(value)?.id)?),
+        "release_task" => json_of(store.release_task(args::<Id>(value)?.id, None, None)?),
         "archived_tasks" => json_of(store.archived_tasks(args::<InProject>(value)?.project_id)?),
         "task_history" => json_of(store.task_history(args::<Id>(value)?.id)?),
         "restore_change" => {
@@ -322,7 +329,7 @@ pub fn state(store: &ProjectStore) -> Answer {
 }
 
 pub fn empty_state() -> Value {
-    json!({ "projects": [], "lanes": [], "labels": [], "modules": [], "tasks": [], "links": [], "blocked": [], "reasons": {} })
+    json!({ "projects": [], "lanes": [], "labels": [], "modules": [], "tasks": [], "links": [], "blocked": [], "work": {} })
 }
 
 fn create_project(store: &ProjectStore, new: CreateProject) -> Result<openboard_core::Project, Failure> {
@@ -407,10 +414,12 @@ fn landing(
     Ok(u32::try_from(at).unwrap_or(u32::MAX))
 }
 
-fn edit_task(store: &ProjectStore, saved: TaskItem, changes: TaskChanges) -> Result<TaskItem, CoreError> {
+pub fn edit_task(store: &ProjectStore, saved: TaskItem, changes: TaskChanges) -> Result<TaskItem, CoreError> {
+    let added = changes.notes_before.as_deref().and_then(|before| saved.notes.strip_prefix(before));
+    let added = added.filter(|added| added.trim_start().starts_with(NOTE_MARK)).unwrap_or_default();
     let edited = TaskItem {
         title: changes.title.unwrap_or_else(|| saved.title.clone()),
-        notes: changes.notes.unwrap_or_else(|| saved.notes.clone()),
+        notes: changes.notes.map_or_else(|| saved.notes.clone(), |notes| notes + added),
         kind: changes.kind.unwrap_or(saved.kind),
         priority: changes.priority.unwrap_or(saved.priority),
         due_date: changes.due_date.unwrap_or_else(|| saved.due_date.clone()),
